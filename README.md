@@ -1,152 +1,69 @@
 # Warranty Revenue Forecasting System
 
-An end-to-end R forecasting project for predicting monthly warranty claim
-revenue across multiple service branches and supporting revenue target
-management.
+**Can a more accurate component actually improve a forecast?** This R project
+tests a challenger twice: first at the start of a month, then as applications
+arrive. A lower tree-model RMSE alone cannot replace the incumbent.
 
-> This repository contains a sanitized portfolio version. Company data,
-> credentials, internal database names, branch identifiers, and generated
-> reports are not included.
+The public research lab generates fictional visits and applications in memory.
+All scores are synthetic, in arbitrary units. No database, private extracts or
+production model are required. The older PDFs are historical background, not
+the specification or evidence for this version.
 
-## Companion Analytics Engineering Layer
+## Run from the repository root
 
-This forecasting repository is paired with
-[warranty-analytics-engineering-layer](https://github.com/william4785-code/warranty-analytics-engineering-layer),
-a synthetic-only dbt Core + DuckDB project that demonstrates the governed data
-layer around warranty forecasting.
+```sh
+# Small example: standard R only
+Rscript --vanilla examples/synthetic-nowcast/demo.R
 
-```text
-dbt + DuckDB analytics engineering layer
-  sources -> tested grains -> point-in-time features -> prediction contract
-                                                        |
-                                                        v
-R forecasting system
-  model fitting -> walk-forward validation -> forecasts -> promotion decisions
-                                                        |
-                                                        v
-dbt monitoring
-  common-key actuals -> RMSE / MAE / WAPE / bias -> branch guardrails
+# Once, in R: install.packages(c("forecast", "xgboost"))
+Rscript --vanilla tests/invariants.R
+Rscript --vanilla scripts/run_research.R
 ```
 
-The companion repository owns transformation, data-quality tests,
-documentation, lineage, feature contracts, and prediction monitoring. This R
-repository owns model fitting, chronological validation, statistical
-diagnostics, and forecasting decisions. The repositories remain separate so
-that the analytics layer cannot silently redefine model labels, validation
-rules, or production decisions.
+The full run fits many small models and may take several minutes. It prints
+scores and a review decision, not a deployable model. Tested locally with R
+4.5.0, forecast 8.24.0 and xgboost 3.2.1.1. Numeric results can vary by build.
 
-## Key Features
+## Research map
 
-- Loads warranty claim detail and monthly summaries from MariaDB
-- Engineers lag, rolling-average, trend, growth, volatility, and seasonal features
-- Compares baseline and year-over-year XGBoost feature sets
-- Evaluates forecasts with RMSE, MAE, and MAPE
-- Performs walk-forward backtesting for ARIMA, ETS, and XGBoost
-- Produces recursive six-month forecasts by branch
-- Combines models using inverse-error weights
-- Learns adaptive weights by branch and forecast horizon
-- Estimates 95% intervals for the automated hybrid forecast
-- Creates interactive Plotly model-comparison charts
-- Exports the final hybrid forecast to Excel
+| Question | Implementation | Evidence |
+| --- | --- | --- |
+| What was knowable at the origin? | [Monthly engine](R/monthly.R) | Expanding six-step forecasts, recursive lags, predictions awaiting outcomes, short-history fallback |
+| Can fewer features help? | [Experiments](R/research.R) | Fold-local recursive feature elimination, seasonality and volatility ablations |
+| Does tuning transfer? | [Runner](scripts/run_research.R) | Nested chronological selection and a final frozen-policy evaluation |
+| Do different assumptions help? | [Challengers](R/research.R) | Rule-based regimes, local-level Kalman model, error correlations and augmented ensembles |
+| Which visits become claims, for how much and when? | [Synthetic pipeline](R/synthetic.R) | Purged cohort tests of probability, conditional severity and application timing |
+| Is the change safe to recommend? | [Governance](R/governance.R) | Common keys, five nowcast cutoffs, site guardrails, fail-closed checks |
 
-## Forecasting Architecture
+Read the [model card](docs/model-card.md) and [validation record](docs/validation.md)
+before interpreting results. The lab demonstrates a review workflow, not
+autonomous model deployment or a production performance claim.
 
-The system combines three complementary forecasting approaches:
+## Companion analytics engineering layer
 
-- **ARIMA** captures autoregressive and time-series patterns.
-- **ETS** models level, trend, and seasonal behavior.
-- **XGBoost** uses engineered historical and calendar features.
+[dbt Core + DuckDB](https://github.com/william4785-code/warranty-analytics-engineering-layer)
+illustrates data tests, point-in-time feature contracts and common-key monitoring.
+It is a separate synthetic example; this lab does not assume its seeds are the same.
 
-Walk-forward backtesting measures each model's historical error. The adaptive
-hybrid model then assigns weights by service branch and forecast horizon,
-allowing short- and medium-term predictions to use different model strengths.
+## Optional reporting adapter
 
-## Feature Engineering
-
-- One-, two-, three-, six-, and twelve-month lags
-- Three- and six-month rolling averages
-- Month-over-month and year-over-year growth
-- Three- and six-month trend measures
-- Rolling volatility
-- Monthly sine and cosine seasonality
-- Warranty claim composition and cost ratios
-- Branch and calendar features
-
-## Technology
-
-- R
-- MariaDB
-- `DBI` and `RMariaDB`
-- `dplyr`, `tidyr`, `purrr`, and `lubridate`
-- `xgboost`
-- `forecast`
-- `Metrics`
-- `ggplot2` and `plotly`
-- `zoo`
-- `writexl`
-
-## Project Structure
-
-```text
-.
-├── scripts/
-│   └── warranty_revenue_forecasting.R
-├── .env.example
-├── .gitignore
-└── README.md
-```
-
-## Configuration
-
-Set the following environment variables before running the analysis:
-
-```text
-MARIADB_HOST
-MARIADB_PORT
-MARIADB_USER
-MARIADB_PASSWORD
-MARIADB_DATABASE
-MARIADB_DETAIL_TABLE
-MARIADB_MONTHLY_TABLE
-REPORT_OUTPUT_DIR
-```
-
-See `.env.example` for non-secret example values.
-
-## Installation
+[The legacy R entry point](scripts/warranty_revenue_forecasting.R) retains
+the monthly SQL adapter, feature comparison, Plotly views and Excel export.
+It is **not** used by the research lab. For a database-free integration test:
 
 ```r
-install.packages(c(
-  "readxl", "dplyr", "stringr", "purrr", "lubridate", "hms",
+install.packages(c("readxl", "dplyr", "stringr", "purrr", "lubridate", "hms",
   "zoo", "xgboost", "Metrics", "ggplot2", "tidyr", "plotly",
-  "forecast", "tibble", "DBI", "RMariaDB", "writexl"
-))
+  "forecast", "tibble", "DBI", "RMariaDB", "writexl"))
+# In a clean UTF-8 session:
+source("tests/adapter.R", encoding = "UTF-8")
 ```
 
-## Running the Forecast
-
-After configuring the database and environment variables:
-
-```r
-source("scripts/warranty_revenue_forecasting.R", encoding = "UTF-8")
-```
-
-The script is an exploratory forecasting workflow and expects the configured
-tables to provide the fields used in the feature-engineering sections.
-
-## Main Outputs
-
-- XGBoost model-performance comparison
-- Feature-importance charts
-- Walk-forward backtesting metrics
-- ARIMA, ETS, and recursive XGBoost forecasts
-- Branch-level adaptive hybrid forecasts
-- Forecast uncertainty intervals
-- Interactive branch and model comparison charts
-- Excel forecast report
-
-## Data Privacy
-
-Do not commit warranty claim records, internal branch mappings, database
-credentials, financial reports, or generated forecasts. Use synthetic or
-anonymized data when demonstrating the workflow.
+For an authorized, compatible monthly source only, configure the MariaDB
+connection and monthly table per [.env.example](.env.example), REPORT_OUTPUT_DIR
+and CLOSED_THROUGH (a certified, past month-end in YYYY-MM-DD format).
+Run `source("scripts/warranty_revenue_forecasting.R", encoding="UTF-8")` in a
+new session. Use the [adapter test](tests/adapter.R) for the column contract
+and fictional site codes. Months must be contiguous and keyed by first day.
+The comparison requires at least five common months after the lag warm-up.
+Do not commit credentials, operational records, identifiers, workbooks or logs.

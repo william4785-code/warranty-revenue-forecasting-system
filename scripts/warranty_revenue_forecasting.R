@@ -55,9 +55,8 @@ close_mariadb <- function(con) {
 }
 
 load_warranty_data <- function() {
-  detail_table <- Sys.getenv("MARIADB_DETAIL_TABLE", "warranty_claim_detail")
   monthly_table <- Sys.getenv("MARIADB_MONTHLY_TABLE", "warranty_claim_monthly")
-  table_names <- c(detail_table, monthly_table)
+  table_names <- monthly_table
   if (any(!str_detect(table_names, "^[A-Za-z0-9_]+$"))) {
     stop("MariaDB table names may contain only letters, numbers, and underscores", call. = FALSE)
   }
@@ -65,18 +64,27 @@ load_warranty_data <- function() {
   con <- connect_mariadb(Sys.getenv("MARIADB_DATABASE", "warranty_analytics"))
   on.exit(close_mariadb(con), add = TRUE)
 
-  df_all <- DBI::dbGetQuery(con, sprintf("SELECT * FROM `%s`", detail_table))
-
   monthly_df <- DBI::dbGetQuery(con, sprintf("SELECT * FROM `%s`", monthly_table))
 
-  list(df_all = df_all, monthly_df = monthly_df)
+  list(monthly_df = monthly_df)
 }
 
-warranty_data <- load_warranty_data()
-df_all <- warranty_data$df_all
-monthly_df <- warranty_data$monthly_df
-rm(warranty_data)
-
+source("R/monthly.R", local = TRUE)
+# A completed month must also be certified as available by the caller.
+closed_through <- as.Date(get_required_env("CLOSED_THROUGH"))
+stopifnot(!is.na(closed_through), closed_through < Sys.Date(),
+          day(closed_through + 1) == 1)
+monthly_df <- (if (identical(Sys.getenv("FORECAST_ADAPTER_TEST"), "synthetic-only")) {
+  synthetic_monthly_input
+} else load_warranty_data()$monthly_df) %>%
+  mutate(年月 = as.Date(年月)) %>%
+  filter(年月 <= closed_through) %>%
+  arrange(據點代號, 年月)
+stopifnot(nrow(monthly_df) > 0, !anyNA(monthly_df$據點代號))
+for (dates in split(monthly_df$年月, monthly_df$據點代號)) {
+  check_months(dates)
+  stopifnot(max(dates) == floor_date(closed_through, "month"))
+}
 model_base <- monthly_df %>%
   mutate(
     總案件數 = 對策案件數 + 保證內案件數,
@@ -228,45 +236,11 @@ model_df_final <- model_base %>%
   ) %>%
   ungroup()
 
+# t-1 versus t-13; never use the outcome or counts from t.
 model_df_final <- model_df_final %>%
-  mutate(
-    yoy_growth_申請總金額 = if_else(
-      !is.na(yoy_申請總金額) & yoy_申請總金額 != 0,
-      (申請總金額 - yoy_申請總金額) / yoy_申請總金額,
-      NA_real_
-    ),
-    yoy_growth_310件數 = if_else(
-      !is.na(yoy_310件數) & yoy_310件數 != 0,
-      (`310件數` - yoy_310件數) / yoy_310件數,
-      NA_real_
-    ),
-    yoy_growth_412件數 = if_else(
-      !is.na(yoy_412件數) & yoy_412件數 != 0,
-      (`412件數` - yoy_412件數) / yoy_412件數,
-      NA_real_
-    )
-  )
-
-model_df_final %>%
-  select(
-    年月, 據點代號, 申請總金額,
-    `lag1_申請總金額`, `lag2_申請總金額`, `lag3_申請總金額`,
-    rolling3_申請總金額, rolling6_申請總金額,
-    yoy_申請總金額, yoy_growth_申請總金額
-  ) %>%
-  arrange(據點代號, 年月) %>%
-  print(n = 40)
-
-model_df_xgb <- model_df_final %>%
-  filter(
-    !is.na(`lag1_申請總金額`),
-    !is.na(`lag2_申請總金額`),
-    !is.na(`lag3_申請總金額`),
-    !is.na(rolling3_申請總金額),
-    !is.na(rolling6_申請總金額),
-    !is.na(yoy_申請總金額)
-  )
-
+  group_by(據點代號) %>%
+  mutate(prior_yoy = lag1_申請總金額 / pmax(1, lag(申請總金額, 13)) - 1) %>%
+  ungroup()
 model_data <- model_df_final %>%
   filter(據點代號 %in% c("B01", "B02", "B03", "B04", "B05")) %>%
   arrange(據點代號, 年月)
@@ -291,84 +265,42 @@ feature_cols_v2 <- c(
   feature_cols_v1,
   "yoy_申請總金額", "yoy_310件數", "yoy_412件數",
   "yoy_對策案件數", "yoy_保證內案件數",
-  "yoy_growth_申請總金額",
-  "yoy_growth_310件數",
-  "yoy_growth_412件數"
+  "prior_yoy"
 )
 
-model_v1 <- model_data %>%
-  filter(if_all(all_of(feature_cols_v1), ~ !is.na(.x))) %>%
-  mutate(branch_id = case_when(
-    據點代號 == "B01" ~ 1,
-    據點代號 == "B02" ~ 2,
-    據點代號 == "B03" ~ 3,
-    據點代號 == "B04" ~ 4,
-    據點代號 == "B05" ~ 5,
-    TRUE ~ NA_real_
-  ))
-
-model_v2 <- model_data %>%
-  filter(if_all(all_of(feature_cols_v2), ~ !is.na(.x))) %>%
-  mutate(branch_id = case_when(
-    據點代號 == "B01" ~ 1,
-    據點代號 == "B02" ~ 2,
-    據點代號 == "B03" ~ 3,
-    據點代號 == "B04" ~ 4,
-    據點代號 == "B05" ~ 5,
-    TRUE ~ NA_real_
-  ))
-
+# One calendar boundary across all sites, same train/test keys for both sets.
+# Later test rows represent rolling ONE-step forecasts with earlier months closed.
+common <- model_data %>%
+  filter(if_all(all_of(feature_cols_v2), is.finite)) %>%
+  mutate(branch_id = match(據點代號, sprintf("B%02d", 1:5)))
+dates <- sort(unique(common$年月))
+if (length(dates) < 5) stop("Insufficient common history for feature comparison")
+cut <- dates[floor(length(dates) * .8)]
+train_v1 <- train_v2 <- filter(common, 年月 <= cut)
+test_v1 <- test_v2 <- filter(common, 年月 > cut)
+stopifnot(max(train_v1$年月) < min(test_v1$年月))
 feature_cols_v1_xgb <- c(feature_cols_v1, "branch_id")
 feature_cols_v2_xgb <- c(feature_cols_v2, "branch_id")
-
-model_v1 <- model_v1 %>%
-  group_by(據點代號) %>%
-  arrange(年月, .by_group = TRUE) %>%
-  mutate(
-    row_id = row_number(),
-    n = n(),
-    split_point = floor(n * 0.8)
-  ) %>%
-  ungroup()
-
-train_v1 <- model_v1 %>%
-  filter(row_id <= split_point)
-
-test_v1 <- model_v1 %>%
-  filter(row_id > split_point)
-
-model_v2 <- model_v2 %>%
-  group_by(據點代號) %>%
-  arrange(年月, .by_group = TRUE) %>%
-  mutate(
-    row_id = row_number(),
-    n = n(),
-    split_point = floor(n * 0.8)
-  ) %>%
-  ungroup()
-
-train_v2 <- model_v2 %>%
-  filter(row_id <= split_point)
-
-test_v2 <- model_v2 %>%
-  filter(row_id > split_point)
-
 train_matrix_v1 <- xgb.DMatrix(
+  nthread = 1,
   data = as.matrix(train_v1[, feature_cols_v1_xgb]),
   label = train_v1$申請總金額
 )
 
 test_matrix_v1 <- xgb.DMatrix(
+  nthread = 1,
   data = as.matrix(test_v1[, feature_cols_v1_xgb]),
   label = test_v1$申請總金額
 )
 
 train_matrix_v2 <- xgb.DMatrix(
+  nthread = 1,
   data = as.matrix(train_v2[, feature_cols_v2_xgb]),
   label = train_v2$申請總金額
 )
 
 test_matrix_v2 <- xgb.DMatrix(
+  nthread = 1,
   data = as.matrix(test_v2[, feature_cols_v2_xgb]),
   label = test_v2$申請總金額
 )
@@ -383,33 +315,26 @@ params <- list(
   colsample_bytree = 0.8
 )
 
-xgb_fit_v1 <- xgb.train(
-  params = params,
-  data = train_matrix_v1,
-  nrounds = 500,
-  evals = list(train = train_matrix_v1, test = test_matrix_v1),
-  early_stopping_rounds = 30,
-  print_every_n = 20
-)
-
-xgb_fit_v2 <- xgb.train(
-  params = params,
-  data = train_matrix_v2,
-  nrounds = 500,
-  evals = list(train = train_matrix_v2, test = test_matrix_v2),
-  early_stopping_rounds = 30,
-  print_every_n = 20
-)
-
+# Fixed budget: the test labels never control early stopping.
+params$nthread <- 1
+set.seed(17)
+xgb_fit_v1 <- xgb.train(params = params, data = train_matrix_v1, nrounds = 200, verbose = 0)
+set.seed(17)
+xgb_fit_v2 <- xgb.train(params = params, data = train_matrix_v2, nrounds = 200, verbose = 0)
 pred_v1 <- predict(xgb_fit_v1, test_matrix_v1)
-rmse_v1 <- rmse(test_v1$申請總金額, pred_v1)
-mae_v1  <- mae(test_v1$申請總金額, pred_v1)
-mape_v1 <- mean(abs((test_v1$申請總金額 - pred_v1) / test_v1$申請總金額), na.rm = TRUE) * 100
+rmse_v1 <- Metrics::rmse(test_v1$申請總金額, pred_v1)
+mae_v1  <- Metrics::mae(test_v1$申請總金額, pred_v1)
+positive_mape <- function(y, p) {
+  keep <- y > 0
+  if (!any(keep)) return(NA_real_)
+  mean(abs((y[keep]-p[keep]) / y[keep])) * 100
+}
+mape_v1 <- positive_mape(test_v1$申請總金額, pred_v1)
 
 pred_v2 <- predict(xgb_fit_v2, test_matrix_v2)
-rmse_v2 <- rmse(test_v2$申請總金額, pred_v2)
-mae_v2  <- mae(test_v2$申請總金額, pred_v2)
-mape_v2 <- mean(abs((test_v2$申請總金額 - pred_v2) / test_v2$申請總金額), na.rm = TRUE) * 100
+rmse_v2 <- Metrics::rmse(test_v2$申請總金額, pred_v2)
+mae_v2  <- Metrics::mae(test_v2$申請總金額, pred_v2)
+mape_v2 <- positive_mape(test_v2$申請總金額, pred_v2)
 
 result_compare <- tibble::tibble(
   模型版本 = c("v1_穩定版", "v2_YoY完整版"),
@@ -476,807 +401,22 @@ ggplot(imp_wide %>% slice_max(abs(diff), n = 20),
   theme_minimal(base_size = 14)
 
 
-target_col <- "申請總金額"
-branch_list <- c("B01", "B02", "B03", "B04", "B05")
-ts_base <- model_df_final %>%
-  filter(據點代號 %in% branch_list) %>%
-  select(年月, 據點代號, 申請總金額)
-
-#ARIMA Training Set
-walk_forward_arima <- function(df_branch, target_col = "申請總金額", min_train = 6, h = 1) {
-
-  df_branch <- df_branch %>%
-    arrange(年月) %>%
-    filter(!is.na(.data[[target_col]]))
-
-  n <- nrow(df_branch)
-  results <- list()
-
-  for (i in seq(min_train, n - h)) {
-    train_y <- df_branch[[target_col]][1:i]
-    test_y  <- df_branch[[target_col]][(i + h)]
-    test_dt <- df_branch$年月[(i + h)]
-
-    fit <- auto.arima(train_y)
-    fc  <- forecast(fit, h = h)
-
-    results[[length(results) + 1]] <- tibble(
-      年月 = test_dt,
-      actual = test_y,
-      pred = as.numeric(fc$mean[h])
-    )
-  }
-
-  bind_rows(results)
-}
-
-arima_backtest <- ts_base %>%
-  group_split(據點代號) %>%
-  map_dfr(function(df_b) {
-    branch <- unique(df_b$據點代號)
-    walk_forward_arima(df_b) %>%
-      mutate(據點代號 = branch, model = "ARIMA")
-  })
-
-#ETS Training Set
-walk_forward_ets <- function(df_branch, target_col = "申請總金額", min_train = 6, h = 1) {
-
-  df_branch <- df_branch %>%
-    arrange(年月) %>%
-    filter(!is.na(.data[[target_col]]))
-
-  n <- nrow(df_branch)
-  results <- list()
-
-  for (i in seq(min_train, n - h)) {
-    train_y <- df_branch[[target_col]][1:i]
-    test_y  <- df_branch[[target_col]][(i + h)]
-    test_dt <- df_branch$年月[(i + h)]
-
-    fit <- ets(train_y)
-    fc  <- forecast(fit, h = h)
-
-    results[[length(results) + 1]] <- tibble(
-      年月 = test_dt,
-      actual = test_y,
-      pred = as.numeric(fc$mean[h])
-    )
-  }
-
-  bind_rows(results)
-}
-
-ets_backtest <- ts_base %>%
-  group_split(據點代號) %>%
-  map_dfr(function(df_b) {
-    branch <- unique(df_b$據點代號)
-    walk_forward_ets(df_b) %>%
-      mutate(據點代號 = branch, model = "ETS")
-  })
-
-#XGBoost Training Set
-walk_forward_xgb <- function(df, feature_cols, target_col = "申請總金額", min_train = 10) {
-
-  df <- df %>%
-    arrange(年月)
-
-  n <- nrow(df)
-  results <- list()
-
-  for (i in seq(min_train, n - 1)) {
-
-    train_df <- df[1:i, ]
-    test_df  <- df[i + 1, ]
-
-    # drop NA
-    train_df <- train_df %>%
-      filter(if_all(all_of(feature_cols), ~ !is.na(.x)))
-
-    test_df <- test_df %>%
-      filter(if_all(all_of(feature_cols), ~ !is.na(.x)))
-
-    if (nrow(test_df) == 0) next
-
-    train_matrix <- xgb.DMatrix(
-      data = as.matrix(train_df[, feature_cols]),
-      label = train_df[[target_col]]
-    )
-
-    test_matrix <- xgb.DMatrix(
-      data = as.matrix(test_df[, feature_cols])
-    )
-
-    fit <- xgb.train(
-      params = list(
-        objective = "reg:squarederror",
-        eval_metric = "rmse",
-        eta = 0.05,
-        max_depth = 4,
-        min_child_weight = 3,
-        subsample = 0.8,
-        colsample_bytree = 0.8
-      ),
-      data = train_matrix,
-      nrounds = 200,
-      verbose = 0
-    )
-
-    pred <- predict(fit, test_matrix)
-
-    results[[length(results) + 1]] <- tibble(
-      年月 = test_df$年月,
-      actual = test_df[[target_col]],
-      pred = pred
-    )
-  }
-
-  bind_rows(results)
-}
-
-model_df_xgb_backtest <- model_df_final %>%
-  filter(據點代號 %in% c("B01", "B02", "B03", "B04", "B05")) %>%
-  mutate(
-    branch_id = case_when(
-      據點代號 == "B01" ~ 1,
-      據點代號 == "B02" ~ 2,
-      據點代號 == "B03" ~ 3,
-      據點代號 == "B04" ~ 4,
-      據點代號 == "B05" ~ 5,
-      TRUE ~ NA_real_
-    )
-  )
-
-xgb_backtest <- model_df_xgb_backtest %>%
-  group_split(據點代號) %>%
-  purrr::map_dfr(function(df_b) {
-    branch <- unique(df_b$據點代號)
-
-    walk_forward_xgb(
-      df_b,
-      feature_cols = feature_cols_v1_xgb
-    ) %>%
-      mutate(據點代號 = branch, model = "XGB")
-  })
-
-backtest_all <- bind_rows(
-  arima_backtest,
-  ets_backtest,
-  xgb_backtest
-)
-
-#Recursive
-
-#ARIMA
-forecast_arima_by_branch <- function(df, h = 6, target_col = "申請總金額") {
-
-  df %>%
-    filter(據點代號 %in% c("B01", "B02", "B03", "B04", "B05")) %>%
-    group_split(據點代號) %>%
-    map_dfr(function(df_b) {
-
-      df_b <- df_b %>%
-        arrange(年月) %>%
-        filter(!is.na(.data[[target_col]]))
-
-      branch <- unique(df_b$據點代號)
-      last_date <- max(df_b$年月, na.rm = TRUE)
-
-      y <- ts(df_b[[target_col]], frequency = 12)
-
-      fit <- auto.arima(y, allowdrift = TRUE)
-      fc  <- forecast(fit, h = h)
-
-      tibble(
-        年月 = seq(from = last_date %m+% months(1), by = "1 month", length.out = h),
-        pred = as.numeric(fc$mean),
-        lower80 = as.numeric(fc$lower[, 1]),
-        upper80 = as.numeric(fc$upper[, 1]),
-        lower95 = as.numeric(fc$lower[, 2]),
-        upper95 = as.numeric(fc$upper[, 2]),
-        據點代號 = branch,
-        model = "ARIMA"
-      )
-    })
-}
-
-arima_forecast <- forecast_arima_by_branch(model_df_final, h = 6)
-print(arima_forecast)
-
-#ETS
-forecast_ets_by_branch <- function(df, h = 6, target_col = "申請總金額") {
-
-  df %>%
-    filter(據點代號 %in% c("B01", "B02", "B03", "B04", "B05")) %>%
-    group_split(據點代號) %>%
-    map_dfr(function(df_b) {
-
-      df_b <- df_b %>%
-        arrange(年月) %>%
-        filter(!is.na(.data[[target_col]]))
-
-      branch <- unique(df_b$據點代號)
-      last_date <- max(df_b$年月, na.rm = TRUE)
-
-      y <- ts(df_b[[target_col]], frequency = 12)
-
-      fit <- ets(y, model = "AAN")
-      fc  <- forecast(fit, h = h)
-
-      tibble(
-        年月 = seq(from = last_date %m+% months(1), by = "1 month", length.out = h),
-        pred = as.numeric(fc$mean),
-        lower80 = as.numeric(fc$lower[, 1]),
-        upper80 = as.numeric(fc$upper[, 1]),
-        lower95 = as.numeric(fc$lower[, 2]),
-        upper95 = as.numeric(fc$upper[, 2]),
-        據點代號 = branch,
-        model = "ETS"
-      )
-    })
-}
-
-ets_forecast <- forecast_ets_by_branch(model_df_final, h = 6)
-print(ets_forecast)
-
-#XGBoost
-feature_cols_recursive_safe <- c(
-  "month", "quarter", "year",
-  "lag1_申請總金額",
-  "lag2_申請總金額",
-  "lag3_申請總金額",
-  "rolling3_申請總金額",
-  "rolling6_申請總金額",
-  "trend_3m",
-  "growth_1m",
-  "volatility_3m",
-  "sin_month",
-  "cos_month"
-)
-
-model_df_recursive <- model_df_final %>%
-  filter(據點代號 %in% c("B01", "B02", "B03", "B04", "B05")) %>%
-  arrange(據點代號, 年月) %>%
-  group_by(據點代號) %>%
-  mutate(
-    month = month(年月),
-    quarter = quarter(年月),
-    year = year(年月),
-    lag1_申請總金額 = lag(申請總金額, 1),
-    lag2_申請總金額 = lag(申請總金額, 2),
-    lag3_申請總金額 = lag(申請總金額, 3),
-    rolling3_申請總金額 = zoo::rollapply(
-      lag(申請總金額, 1), 3, mean,
-      fill = NA, align = "right", na.rm = TRUE
-    ),
-    rolling6_申請總金額 = zoo::rollapply(
-      lag(申請總金額, 1), 6, mean,
-      fill = NA, align = "right", na.rm = TRUE
-    )
-  ) %>%
-  ungroup()
-
-forecast_xgb_recursive_single <- function(df_branch, h = 6, target_col = "申請總金額") {
-
-  df_branch <- df_branch %>%
-    arrange(年月) %>%
-    filter(if_all(all_of(feature_cols_recursive_safe), ~ !is.na(.x)))
-
-  branch <- unique(df_branch$據點代號)
-
-  train_matrix <- xgb.DMatrix(
-    data = as.matrix(df_branch[, feature_cols_recursive_safe]),
-    label = df_branch[[target_col]]
-  )
-
-  fit <- xgb.train(
-    params = list(
-      objective = "reg:squarederror",
-      eval_metric = "rmse",
-      eta = 0.05,
-      max_depth = 4,
-      min_child_weight = 3,
-      subsample = 0.8,
-      colsample_bytree = 0.8
-    ),
-    data = train_matrix,
-    nrounds = 200,
-    verbose = 0
-  )
-
-  history_vals <- df_branch[[target_col]]
-  last_date <- max(df_branch$年月, na.rm = TRUE)
-
-  results <- vector("list", h)
-
-  for (step in seq_len(h)) {
-
-    future_date <- last_date %m+% months(step)
-
-    new_row <- tibble(
-      年月 = future_date,
-      month = month(future_date),
-      quarter = quarter(future_date),
-      year = year(future_date),
-
-      lag1_申請總金額 = tail(history_vals, 1),
-      lag2_申請總金額 = tail(history_vals, 2)[1],
-      lag3_申請總金額 = tail(history_vals, 3)[1],
-      lag6_申請總金額 = tail(history_vals, 6)[1],
-
-      rolling3_申請總金額 = mean(tail(history_vals, 3), na.rm = TRUE),
-      rolling6_申請總金額 = mean(tail(history_vals, 6), na.rm = TRUE),
-
-      trend_3m = tail(history_vals, 1) - tail(history_vals, 3)[1],
-      trend_6m = tail(history_vals, 1) - tail(history_vals, 6)[1],
-
-      growth_1m = ifelse(
-        tail(history_vals, 2)[1] != 0,
-        (tail(history_vals, 1) - tail(history_vals, 2)[1]) / tail(history_vals, 2)[1],
-        NA_real_
-      ),
-
-      growth_3m = ifelse(
-        tail(history_vals, 3)[1] != 0,
-        (tail(history_vals, 1) - tail(history_vals, 3)[1]) / tail(history_vals, 3)[1],
-        NA_real_
-      ),
-
-      volatility_3m = sd(tail(history_vals, 3), na.rm = TRUE),
-      volatility_6m = sd(tail(history_vals, 6), na.rm = TRUE),
-
-      sin_month = sin(2 * pi * month(future_date) / 12),
-      cos_month = cos(2 * pi * month(future_date) / 12)
-    )
-
-    pred_matrix <- xgb.DMatrix(
-      data = as.matrix(new_row[, feature_cols_recursive_safe])
-    )
-
-    pred <- predict(fit, pred_matrix)
-
-    history_vals <- c(history_vals, pred)
-
-    results[[step]] <- tibble(
-      年月 = future_date,
-      pred = as.numeric(pred),
-      據點代號 = branch,
-      model = "XGB_recursive"
-    )
-  }
-
-  bind_rows(results)
-}
-
-xgb_forecast <- model_df_recursive %>%
-  filter(據點代號 %in% c("B01", "B02", "B03", "B04", "B05")) %>%
-  group_split(據點代號) %>%
-  purrr::map_dfr(~ forecast_xgb_recursive_single(.x, h = 6))
-
-print(xgb_forecast)
-
-#Forecast_Combine
-forecast_all <- bind_rows(
-  arima_forecast,
-  ets_forecast,
-  xgb_forecast
-)
-
-print(forecast_all)
-
-history_plot_df <- model_df_final %>%
-  filter(據點代號 %in% c("B01", "B02", "B03", "B04", "B05")) %>%
-  select(年月, 據點代號, 申請總金額) %>%
-  mutate(type = "歷史", value = 申請總金額) %>%
-  select(年月, 據點代號, type, value)
-
-forecast_plot_df <- forecast_all %>%
-  mutate(type = model, value = pred) %>%
-  select(年月, 據點代號, type, value)
-
-plot_df <- bind_rows(history_plot_df, forecast_plot_df)
-
-ggplot(plot_df, aes(x = 年月, y = value, color = type)) +
-  geom_line() +
-  facet_wrap(~ 據點代號, scales = "free_y") +
-  theme_minimal() +
-  labs(
-    title = "ARIMA / ETS / XGBoost Recursive Forecast",
-    x = "年月",
-    y = "申請總金額",
-    color = "資料類型"
-  )
-
-#Hybrid Modelling phase
-#Parameters
-
-bt_eval_branch <- backtest_all %>%
-  group_by(據點代號, model) %>%
-  summarise(
-    RMSE = sqrt(mean((actual - pred)^2, na.rm = TRUE)),
-    MAE  = mean(abs(actual - pred), na.rm = TRUE),
-    MAPE = mean(abs((actual - pred) / actual), na.rm = TRUE) * 100,
-    .groups = "drop"
-  )
-
-print(bt_eval_branch)
-
-bt_weights_branch <- bt_eval_branch %>%
-  mutate(inv_rmse = 1 / RMSE) %>%
-  group_by(據點代號) %>%
-  mutate(weight = inv_rmse / sum(inv_rmse, na.rm = TRUE)) %>%
-  ungroup()
-
-print(bt_weights_branch)
-
-forecast_all <- bind_rows(
-  arima_forecast %>% select(年月, 據點代號, model, pred),
-  ets_forecast   %>% select(年月, 據點代號, model, pred),
-  xgb_forecast   %>% select(年月, 據點代號, model, pred)
-)
-
-hybrid_forecast_branch <- forecast_all %>%
-  left_join(
-    bt_weights_branch %>% select(據點代號, model, weight),
-    by = c("據點代號", "model")
-  ) %>%
-  mutate(weighted_pred = pred * weight) %>%
-  group_by(年月, 據點代號) %>%
-  summarise(
-    pred = sum(weighted_pred, na.rm = TRUE),
-    model = "Hybrid",
-    .groups = "drop"
-  )
-
-print(hybrid_forecast_branch)
-
-forecast_all_with_hybrid <- bind_rows(
-  forecast_all,
-  hybrid_forecast_branch
-)
-
-history_plot_df <- model_df_final %>%
-  filter(據點代號 %in% c("B01", "B02", "B03", "B04", "B05")) %>%
-  select(年月, 據點代號, 申請總金額) %>%
-  mutate(type = "歷史", value = 申請總金額) %>%
-  select(年月, 據點代號, type, value)
-
-forecast_plot_df <- forecast_all_with_hybrid %>%
-  mutate(type = model, value = pred) %>%
-  select(年月, 據點代號, type, value)
-
-plot_df <- bind_rows(history_plot_df, forecast_plot_df)
-
-ggplot(plot_df, aes(x = 年月, y = value, color = type)) +
-  geom_line(linewidth = 0.9) +
-  facet_wrap(~ 據點代號, scales = "free_y") +
-  theme_minimal(base_size = 14) +
-  labs(
-    title = "ARIMA / ETS / XGBoost / Hybrid Forecast",
-    x = "年月",
-    y = "申請總金額",
-    color = "資料類型"
-  )
-
-#Model Charateristics divide
-forecast_all_h <- forecast_all %>%
-  arrange(據點代號, 年月) %>%
-  group_by(據點代號) %>%
-  mutate(h = row_number()) %>%   # h = 第幾期（1,2,3,...）
-  ungroup()
-
-hybrid_horizon <- forecast_all_h %>%
-  group_by(據點代號, 年月) %>%
-  summarise(
-    pred = case_when(
-
-      # 🔥 t+1：完全用 XGB
-      first(h) == 1 ~ pred[model == "XGB_recursive"],
-
-      # 🔥 t+2：三模型平均
-      first(h) == 2 ~ mean(pred, na.rm = TRUE),
-
-      # 🔥 t+3+：只用 ARIMA + ETS
-      first(h) >= 3 ~ mean(pred[model %in% c("ARIMA", "ETS")], na.rm = TRUE)
-
-    ),
-    model = "Hybrid_horizon",
-    .groups = "drop"
-  )
-
-forecast_all_final <- bind_rows(
-  forecast_all,
-  hybrid_horizon
-)
-
-forecast_plot_df <- forecast_all_final %>%
-  mutate(type = model, value = pred) %>%
-  select(年月, 據點代號, type, value)
-
-plot_df <- bind_rows(history_plot_df, forecast_plot_df)
-
-ggplot(plot_df, aes(x = 年月, y = value, color = type)) +
-  geom_line(linewidth = 0.9) +
-  facet_wrap(~ 據點代號, scales = "free_y") +
-  theme_minimal(base_size = 14) +
-  labs(
-    title = "Horizon-based Hybrid Forecast",
-    x = "年月",
-    y = "申請總金額",
-    color = "模型"
-  )
-
-#Adaptive Hybrid Forecast Model
-branch_list <- c("B01", "B02", "B03", "B04", "B05")
-h_max <- 6
-
-#ARIMA
-walk_forward_arima_multi <- function(df_branch, target_col = "申請總金額", min_train = 10, h_max = 6) {
-
-  df_branch <- df_branch %>%
-    arrange(年月) %>%
-    filter(!is.na(.data[[target_col]]))
-
-  n <- nrow(df_branch)
-  results <- list()
-
-  for (i in seq(min_train, n - 1)) {
-
-    max_h_here <- min(h_max, n - i)
-    if (max_h_here < 1) next
-
-    train_y <- ts(df_branch[[target_col]][1:i], frequency = 12)
-    fit <- auto.arima(train_y)
-    fc  <- forecast(fit, h = max_h_here)
-
-    for (h in seq_len(max_h_here)) {
-      results[[length(results) + 1]] <- tibble(
-        年月 = df_branch$年月[i + h],
-        actual = df_branch[[target_col]][i + h],
-        pred = as.numeric(fc$mean[h]),
-        h = h
-      )
-    }
-  }
-
-  bind_rows(results)
-}
-
-arima_backtest_h <- model_df_final %>%
-  filter(據點代號 %in% branch_list) %>%
-  group_split(據點代號) %>%
-  map_dfr(function(df_b) {
-    branch <- unique(df_b$據點代號)
-    walk_forward_arima_multi(df_b, min_train = 10, h_max = h_max) %>%
-      mutate(據點代號 = branch, model = "ARIMA")
-  })
-
-#ETS
-walk_forward_ets_multi <- function(df_branch, target_col = "申請總金額", min_train = 10, h_max = 6) {
-
-  df_branch <- df_branch %>%
-    arrange(年月) %>%
-    filter(!is.na(.data[[target_col]]))
-
-  n <- nrow(df_branch)
-  results <- list()
-
-  for (i in seq(min_train, n - 1)) {
-
-    max_h_here <- min(h_max, n - i)
-    if (max_h_here < 1) next
-
-    train_y <- ts(df_branch[[target_col]][1:i], frequency = 12)
-    fit <- ets(train_y)
-    fc  <- forecast(fit, h = max_h_here)
-
-    for (h in seq_len(max_h_here)) {
-      results[[length(results) + 1]] <- tibble(
-        年月 = df_branch$年月[i + h],
-        actual = df_branch[[target_col]][i + h],
-        pred = as.numeric(fc$mean[h]),
-        h = h
-      )
-    }
-  }
-
-  bind_rows(results)
-}
-
-ets_backtest_h <- model_df_final %>%
-  filter(據點代號 %in% branch_list) %>%
-  group_split(據點代號) %>%
-  map_dfr(function(df_b) {
-    branch <- unique(df_b$據點代號)
-    walk_forward_ets_multi(df_b, min_train = 24, h_max = h_max) %>%
-      mutate(據點代號 = branch, model = "ETS")
-  })
-
-#XGBoost
-walk_forward_xgb_multi <- function(df_branch,
-                                   feature_cols,
-                                   target_col = "申請總金額",
-                                   min_train = 10,
-                                   h_max = 6) {
-
-  df_branch <- df_branch %>%
-    arrange(年月)
-
-  n <- nrow(df_branch)
-  results <- list()
-
-  for (i in seq(min_train, n - 1)) {
-
-    train_df <- df_branch[1:i, ] %>%
-      filter(if_all(all_of(feature_cols), ~ !is.na(.x))) %>%
-      filter(!is.na(.data[[target_col]]))
-
-    if (nrow(train_df) < 12) next
-
-    fit <- xgb.train(
-      params = list(
-        objective = "reg:squarederror",
-        eval_metric = "rmse",
-        eta = 0.05,
-        max_depth = 4,
-        min_child_weight = 3,
-        subsample = 0.8,
-        colsample_bytree = 0.8
-      ),
-      data = xgb.DMatrix(
-        data = as.matrix(train_df[, feature_cols]),
-        label = train_df[[target_col]]
-      ),
-      nrounds = 200,
-      verbose = 0
-    )
-
-    history_vals <- df_branch[[target_col]][1:i]
-    last_date <- df_branch$年月[i]
-    max_h_here <- min(h_max, n - i)
-
-    for (h in seq_len(max_h_here)) {
-      future_date <- last_date %m+% months(h)
-
-      new_row <- tibble(
-        年月 = future_date,
-        month = month(future_date),
-        quarter = quarter(future_date),
-        year = year(future_date),
-
-        lag1_申請總金額 = tail(history_vals, 1),
-        lag2_申請總金額 = tail(history_vals, 2)[1],
-        lag3_申請總金額 = tail(history_vals, 3)[1],
-        lag6_申請總金額 = tail(history_vals, 6)[1],
-
-        rolling3_申請總金額 = mean(tail(history_vals, 3), na.rm = TRUE),
-        rolling6_申請總金額 = mean(tail(history_vals, 6), na.rm = TRUE),
-
-        trend_3m = tail(history_vals, 1) - tail(history_vals, 3)[1],
-        trend_6m = tail(history_vals, 1) - tail(history_vals, 6)[1],
-
-        growth_1m = ifelse(
-          tail(history_vals, 2)[1] != 0,
-          (tail(history_vals, 1) - tail(history_vals, 2)[1]) / tail(history_vals, 2)[1],
-          NA_real_
-        ),
-
-        growth_3m = ifelse(
-          tail(history_vals, 3)[1] != 0,
-          (tail(history_vals, 1) - tail(history_vals, 3)[1]) / tail(history_vals, 3)[1],
-          NA_real_
-        ),
-
-        volatility_3m = sd(tail(history_vals, 3), na.rm = TRUE),
-        volatility_6m = sd(tail(history_vals, 6), na.rm = TRUE),
-
-        sin_month = sin(2 * pi * month(future_date) / 12),
-        cos_month = cos(2 * pi * month(future_date) / 12)
-      )
-
-      pred <- predict(
-        fit,
-        xgb.DMatrix(data = as.matrix(new_row[, feature_cols]))
-      )
-
-      history_vals <- c(history_vals, pred)
-
-      results[[length(results) + 1]] <- tibble(
-        年月 = df_branch$年月[i + h],
-        actual = df_branch[[target_col]][i + h],
-        pred = as.numeric(pred),
-        h = h
-      )
-    }
-  }
-
-  bind_rows(results)
-}
-
-xgb_backtest_h <- model_df_recursive %>%
-  filter(據點代號 %in% branch_list) %>%
-  group_split(據點代號) %>%
-  map_dfr(function(df_b) {
-    branch <- unique(df_b$據點代號)
-    walk_forward_xgb_multi(
-      df_b,
-      feature_cols = feature_cols_recursive_safe,
-      min_train = 24,
-      h_max = h_max
-    ) %>%
-      mutate(據點代號 = branch, model = "XGB")
-  })
-
-#Combine
-backtest_all_h <- bind_rows(
-  arima_backtest_h,
-  ets_backtest_h,
-  xgb_backtest_h
-)
-bt_eval_h <- backtest_all_h %>%
-  group_by(據點代號, model, h) %>%
-  summarise(
-    RMSE = sqrt(mean((actual - pred)^2, na.rm = TRUE)),
-    MAE  = mean(abs(actual - pred), na.rm = TRUE),
-    MAPE = mean(abs((actual - pred) / actual), na.rm = TRUE) * 100,
-    .groups = "drop"
-  )
-
-bt_weights_h <- bt_eval_h %>%
-  mutate(inv_rmse = 1 / RMSE) %>%
-  group_by(據點代號, h) %>%
-  mutate(weight = inv_rmse / sum(inv_rmse, na.rm = TRUE)) %>%
-  ungroup()
-
-forecast_all <- bind_rows(
-  arima_forecast %>% select(年月, 據點代號, model, pred),
-  ets_forecast   %>% select(年月, 據點代號, model, pred),
-  xgb_forecast   %>% select(年月, 據點代號, model, pred)
-)
-
-forecast_all_h <- forecast_all %>%
-  arrange(據點代號, model, 年月) %>%
-  group_by(據點代號, model) %>%
-  mutate(h = row_number()) %>%
-  ungroup()
-
-hybrid_auto <- forecast_all_h %>%
-  left_join(
-    bt_weights_h %>%
-      select(據點代號, h, model, weight_h = weight),
-    by = c("據點代號", "h", "model")
-  ) %>%
-  left_join(
-    bt_weights_branch %>%
-      select(據點代號, model, weight_branch = weight),
-    by = c("據點代號", "model")
-  ) %>%
-  left_join(
-    bt_eval_h %>%
-      select(據點代號, model, h, RMSE),
-    by = c("據點代號", "model", "h")
-  ) %>%
-  mutate(
-    weight_final = coalesce(weight_h, weight_branch)
-  ) %>%
-  group_by(據點代號, h) %>%
-  mutate(
-    weight_final = weight_final / sum(weight_final, na.rm = TRUE)
-  ) %>%
-  ungroup() %>%
-  mutate(
-    weighted_pred = pred * weight_final,
-    weighted_var  = (weight_final^2) * (RMSE^2)
-  ) %>%
-  group_by(據點代號, 年月, h) %>%
-  summarise(
-    pred = sum(weighted_pred, na.rm = TRUE),
-    hybrid_sd = sqrt(sum(weighted_var, na.rm = TRUE)),
-    lower95 = pred - 1.96 * hybrid_sd,
-    upper95 = pred + 1.96 * hybrid_sd,
-    model = "Hybrid_auto",
-    .groups = "drop"
-  )
-
+# Identical rolling-origin and final forecast code; never join on aliases.
+branch_list <- sort(unique(model_data$據點代號))
+ledger <- map_dfr(split(model_data, model_data$據點代號), function(d) {
+  b <- walk_site(d$申請總金額, month(d$年月[1]))
+  dates <- seq(d$年月[1], by = "month", length.out = nrow(d) + 6L)
+  mutate(b, 據點代號 = d$據點代號[1], 年月 = .env$dates[target],
+         origin_date = .env$dates[origin], latest = origin == nrow(.env$d))
+})
+backtest_all_h <- ledger %>% filter(!is.na(actual)) %>%
+  pivot_longer(all_of(c(models, "Hybrid")), names_to = "model", values_to = "pred")
+backtest_all <- filter(backtest_all_h, h == 1)
+forecast_all <- ledger %>% filter(latest) %>%
+  select(據點代號, 年月, h, all_of(models)) %>%
+  pivot_longer(all_of(models), names_to = "model", values_to = "pred")
+hybrid_auto <- ledger %>% filter(latest) %>%
+  transmute(據點代號, 年月, h, pred = Hybrid, lower95, upper95, route, model = "Hybrid_auto")
 history_plot_df <- model_df_final %>%
   filter(據點代號 %in% branch_list) %>%
   select(年月, 據點代號, 申請總金額) %>%
@@ -1319,12 +459,10 @@ ggplot(plot_df, aes(x = 年月, y = value, color = type)) +
     color = "模型"
   )
 
-branch_list <- c("B01", "B02", "B03", "B04", "B05")
-
 make_branch_plotly <- function(df_branch) {
 
   branch <- unique(df_branch$據點代號)
-  model_levels <- c("歷史", "ARIMA", "ETS", "XGB_recursive", "Hybrid_auto")
+  model_levels <- c("歷史", "ARIMA", "ETS", "XGB", "Hybrid_auto")
 
   df_branch <- df_branch %>%
     mutate(
@@ -1361,7 +499,7 @@ make_branch_plotly <- function(df_branch) {
           x = ~年月,
           ymin = ~lower95,
           ymax = ~upper95,
-          name = "Hybrid 95% CI",
+          name = "Hybrid nominal 95% PI",
           line = list(color = "transparent"),
           fillcolor = "rgba(0, 100, 255, 0.15)",
           showlegend = TRUE,
@@ -1375,7 +513,7 @@ make_branch_plotly <- function(df_branch) {
     list(
       method = "update",
       args = list(
-        list(visible = c(TRUE, FALSE, FALSE, FALSE, FALSE)),
+        list(visible = c(TRUE, FALSE, FALSE, FALSE, FALSE, FALSE)),
         list(title = paste0(branch, " 預測圖：歷史"))
       ),
       label = "歷史"
@@ -1383,7 +521,7 @@ make_branch_plotly <- function(df_branch) {
     list(
       method = "update",
       args = list(
-        list(visible = c(TRUE, TRUE, FALSE, FALSE, FALSE)),
+        list(visible = c(TRUE, TRUE, FALSE, FALSE, FALSE, FALSE)),
         list(title = paste0(branch, " 預測圖：歷史 + ARIMA"))
       ),
       label = "ARIMA"
@@ -1391,7 +529,7 @@ make_branch_plotly <- function(df_branch) {
     list(
       method = "update",
       args = list(
-        list(visible = c(TRUE, FALSE, TRUE, FALSE, FALSE)),
+        list(visible = c(TRUE, FALSE, TRUE, FALSE, FALSE, FALSE)),
         list(title = paste0(branch, " 預測圖：歷史 + ETS"))
       ),
       label = "ETS"
@@ -1399,7 +537,7 @@ make_branch_plotly <- function(df_branch) {
     list(
       method = "update",
       args = list(
-        list(visible = c(TRUE, FALSE, FALSE, TRUE, FALSE)),
+        list(visible = c(TRUE, FALSE, FALSE, TRUE, FALSE, FALSE)),
         list(title = paste0(branch, " 預測圖：歷史 + XGB"))
       ),
       label = "XGB"
@@ -1407,7 +545,7 @@ make_branch_plotly <- function(df_branch) {
     list(
       method = "update",
       args = list(
-        list(visible = c(TRUE, FALSE, FALSE, FALSE, TRUE)),
+        list(visible = c(TRUE, FALSE, FALSE, FALSE, TRUE, TRUE)),
         list(title = paste0(branch, " 預測圖：歷史 + Hybrid"))
       ),
       label = "Hybrid"
@@ -1415,7 +553,7 @@ make_branch_plotly <- function(df_branch) {
     list(
       method = "update",
       args = list(
-        list(visible = c(TRUE, TRUE, TRUE, TRUE, TRUE)),
+        list(visible = c(TRUE, TRUE, TRUE, TRUE, TRUE, TRUE)),
         list(title = paste0(branch, " 預測圖：全部模型"))
       ),
       label = "全部"
