@@ -1,0 +1,37 @@
+# From the repository root: Rscript --vanilla scripts/run_research.R
+source("R/monthly.R")
+source("R/synthetic.R")
+source("R/research.R")
+source("R/governance.R")
+
+cat("SYNTHETIC ONLY | arbitrary units | no operational promotion\n")
+v <- simulate_visits()
+panel <- monthly_panel(v)
+print(cohort_test(v))
+sites <- c("Cedar","Linen","Reed")
+fallback <- walk_site(panel$Sprout$total)
+stopifnot(all(fallback$route == "short_history"), all(is.na(fallback$upper95)))
+raw <- do.call(rbind, lapply(sites, function(site) {
+  message("Evaluating ", site)
+  data.frame(site = site, research_site(panel[[site]]$total))
+}))
+freeze <- 46L
+ledger <- apply_policies(raw, freeze)
+arms <- c(models, "no_cycle","no_vol","rfe","shallow","deep","tuned","state",
+          "Hybrid","dynamic","augmented","challenger")
+cat("Development: rolling selection, fully observed by freeze\n")
+print(compare(subset(ledger, origin >= 31 & target <= freeze), arms))
+origins <- freeze:54
+hold <- subset(ledger, origin %in% origins)
+stopifnot(length(unique(hold$arm)) == 1, all(hold$target > freeze))
+cat("Frozen policy:", unique(hold$arm), "\n")
+print(compare(hold, arms))
+cat("State-space error correlation vs incumbent components\n")
+print(cor(hold[models] - hold$actual, hold$state - hold$actual))
+cat("Nominal interval coverage by horizon where available\n")
+print(sapply(split(hold,hold$h), function(d)
+  mean(d$actual >= d$lower95 & d$actual <= d$upper95, na.rm=TRUE)))
+nc <- nowcasts(hold, panel)
+cat("Final gates and relative RMSE changes (negative is better)\n")
+verdict <- decision(hold, nc, sites, origins)
+print(verdict)
